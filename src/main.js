@@ -106,8 +106,8 @@ const roundOver = document.getElementById('round-over');
 
 // Offscreen lightweight canvas for fast AI detection without lagging main UI
 const aiCanvas = document.createElement('canvas');
-aiCanvas.width = 256;
-aiCanvas.height = 192;
+aiCanvas.width = 320;
+aiCanvas.height = 180;
 const aiCtx = aiCanvas.getContext('2d', { willReadFrequently: false });
 
 // Optimized Three.js setup (1x pixel ratio, no heavy AA)
@@ -219,7 +219,7 @@ function playRigAnim(type) {
 async function initCameraAndAI() {
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: 'environment', width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 30 } },
+      video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
       audio: false
     });
     video.srcObject = stream;
@@ -229,8 +229,8 @@ async function initCameraAndAI() {
   }
 
   try {
-    await tf.setBackend('webgl');
-    await tf.ready();
+    try { await tf.setBackend('webgl'); await tf.ready(); }
+    catch (_) { await tf.setBackend('cpu'); await tf.ready(); }
     state.detector = await cocoSsd.load({ base: 'lite_mobilenet_v2' });
     document.getElementById('ai-status').textContent = 'VISION: AI READY';
     startDetectionTimer();
@@ -240,21 +240,21 @@ async function initCameraAndAI() {
 }
 
 function startDetectionTimer() {
-  if (state.aiTimer) clearInterval(state.aiTimer);
-  // Run every 320ms on 256x192 canvas so 3D render & touch stay 60 FPS
-  let busy = false;
-  state.aiTimer = setInterval(async () => {
-    if (busy || !state.detector || video.readyState < 2 || !state.inMatch) return;
-    busy = true;
-    try {
-      aiCtx.drawImage(video, 0, 0, aiCanvas.width, aiCanvas.height);
-      const preds = await state.detector.detect(aiCanvas, 2, 0.45);
-      state.latestDetections = preds.filter(p => p.class === 'person');
-      const hasTarget = checkCrosshairHit().hit;
-      document.getElementById('target-badge').classList.toggle('hidden', !hasTarget);
-    } catch (_) {}
-    busy = false;
-  }, 320);
+  const loop = async () => {
+    if (state.detector && video.readyState >= 2 && state.inMatch && video.videoWidth) {
+      try {
+        // crop video to the same 16:9 as the canvas (no stretching) so the person shape stays natural
+        aiCtx.drawImage(video, 0, 0, aiCanvas.width, aiCanvas.height);
+        const preds = await state.detector.detect(aiCanvas, 5, 0.2);
+        const people = preds.filter(p => p.class === 'person' && p.score > 0.2);
+        if (people.length) { state.latestDetections = people; state.lastSeen = performance.now(); }
+        else if (performance.now() - (state.lastSeen || 0) > 700) state.latestDetections = [];
+        document.getElementById('target-badge').classList.toggle('hidden', !checkCrosshairHit().hit);
+      } catch (_) {}
+    }
+    setTimeout(loop, 120);
+  };
+  loop();
 }
 
 function checkCrosshairHit() {
@@ -262,8 +262,8 @@ function checkCrosshairHit() {
   const hTotal = aiCanvas.height;
   const cx = wTotal * 0.5;
   const cy = hTotal * 0.5;
-  const tolX = wTotal * 0.06;
-  const tolY = hTotal * 0.06;
+  const tolX = wTotal * 0.12;
+  const tolY = hTotal * 0.12;
 
   for (const person of state.latestDetections) {
     const [x, y, w, h] = person.bbox;
