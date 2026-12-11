@@ -12,6 +12,7 @@ const state = {
   currentWeapon: 'pistol',
   reloading: false,
   inMatch: false,
+  isHost: false,
   ws: null,
   detector: null,
   latestDetections: [],
@@ -56,7 +57,6 @@ const clock = new THREE.Clock();
 const loader = new GLTFLoader();
 
 function loadModels() {
-  // 1. Load J-Toastie FPS Rig (Hands + Animations)
   loader.load('/models/fps_rig.glb', (gltf) => {
     rigModel = gltf.scene;
     rigModel.scale.set(0.85, 0.85, 0.85);
@@ -71,7 +71,6 @@ function loadModels() {
     const idleClip = actions['Armature|Idle'] || actions['Idle'] || actions['Armature|Grip'] || Object.values(actions)[0];
     if (idleClip) idleClip.play();
 
-    // Find right-hand bone if rigged so weapons follow hand recoil/reload
     let handBone = null;
     rigModel.traverse((obj) => {
       if (obj.isBone && /hand.*r|r.*hand|righthand|weapon/i.test(obj.name)) {
@@ -80,7 +79,6 @@ function loadModels() {
     });
     const mountTarget = handBone || weaponAnchor;
 
-    // 2. Load Quaternius Pistol
     loader.load('/models/pistol.glb', (pGltf) => {
       pistolModel = pGltf.scene;
       pistolModel.scale.setScalar(handBone ? 0.35 : 0.25);
@@ -91,7 +89,6 @@ function loadModels() {
       mountTarget.add(pistolModel);
     });
 
-    // 3. Load Quaternius Submachine Gun
     loader.load('/models/smg.glb', (sGltf) => {
       smgModel = sGltf.scene;
       smgModel.scale.setScalar(handBone ? 0.35 : 0.25);
@@ -235,9 +232,27 @@ function switchWeapon() {
 }
 
 function sendPacket(obj) {
-  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-    state.ws.send(JSON.stringify(obj));
+  const raw = JSON.stringify(obj);
+  if (state.isHost) {
+    LocalServer.sendToClient({ payload: raw }).catch(() => {});
+  } else if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    state.ws.send(raw);
   }
+}
+
+function handleIncomingMessage(raw) {
+  try {
+    const msg = JSON.parse(raw);
+    if (msg.type === 'JOINED' && !state.inMatch) {
+      startMatch();
+    } else if (msg.type === 'HIT') {
+      applyDamage(msg.damage);
+    } else if (msg.type === 'ELIMINATED') {
+      endRound(true);
+    } else if (msg.type === 'REMATCH') {
+      resetRound();
+    }
+  } catch (_) {}
 }
 
 function connectSocket(ip) {
@@ -251,22 +266,11 @@ function connectSocket(ip) {
   };
 
   ws.onmessage = (event) => {
-    try {
-      const msg = JSON.parse(event.data);
-      if (msg.type === 'JOINED' && !state.inMatch) {
-        startMatch();
-      } else if (msg.type === 'HIT') {
-        applyDamage(msg.damage);
-      } else if (msg.type === 'ELIMINATED') {
-        endRound(true);
-      } else if (msg.type === 'REMATCH') {
-        resetRound();
-      }
-    } catch (_) {}
+    handleIncomingMessage(event.data);
   };
 
   ws.onerror = () => {
-    document.getElementById('lobby-status').textContent = 'Connection failed. Check IP & Hotspot.';
+    document.getElementById('lobby-status').textContent = `Could not reach ws://${ip}:8765. Check Hotspot IP.`;
   };
 }
 
@@ -317,18 +321,24 @@ function resetRound() {
 
 document.getElementById('btn-host').addEventListener('click', async () => {
   try {
+    state.isHost = true;
+    await LocalServer.removeAllListeners();
+    await LocalServer.addListener('message', (data) => {
+      if (data && data.payload) handleIncomingMessage(data.payload);
+    });
     const res = await LocalServer.startServer({ port: 8765 });
     document.getElementById('host-info').classList.remove('hidden');
     document.getElementById('host-ip-display').textContent = res.ip;
-    setTimeout(() => connectSocket('127.0.0.1'), 400);
+    document.getElementById('lobby-status').textContent = 'Server ready! Waiting for friend...';
   } catch (e) {
-    document.getElementById('lobby-status').textContent = 'Host plugin error: ' + e.message;
+    document.getElementById('lobby-status').textContent = 'Host error: ' + e.message;
   }
 });
 
 document.getElementById('btn-join').addEventListener('click', () => {
   const ip = document.getElementById('input-host-ip').value.trim();
   if (!ip) return;
+  state.isHost = false;
   document.getElementById('lobby-status').textContent = `Connecting to ${ip}...`;
   connectSocket(ip);
 });

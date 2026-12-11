@@ -30,18 +30,20 @@ public class LocalServerPlugin extends Plugin {
             }
             server = new WebSocketServer(new InetSocketAddress("0.0.0.0", port)) {
                 @Override
-                public void onOpen(WebSocket conn, ClientHandshake handshake) {}
+                public void onOpen(WebSocket conn, ClientHandshake handshake) {
+                    JSObject data = new JSObject();
+                    data.put("payload", "{\"type\":\"JOINED\"}");
+                    notifyListeners("message", data);
+                }
 
                 @Override
                 public void onClose(WebSocket conn, int code, String reason, boolean remote) {}
 
                 @Override
                 public void onMessage(WebSocket conn, String message) {
-                    for (WebSocket client : getConnections()) {
-                        if (client != conn && client.isOpen()) {
-                            client.send(message);
-                        }
-                    }
+                    JSObject data = new JSObject();
+                    data.put("payload", message);
+                    notifyListeners("message", data);
                 }
 
                 @Override
@@ -65,11 +67,23 @@ public class LocalServerPlugin extends Plugin {
         }
     }
 
+    @PluginMethod
+    public void sendToClient(PluginCall call) {
+        String payload = call.getString("payload", "");
+        if (server != null) {
+            for (WebSocket client : server.getConnections()) {
+                if (client.isOpen()) {
+                    client.send(payload);
+                }
+            }
+        }
+        call.resolve();
+    }
+
     private String getLocalIpAddress() {
         String fallbackIp = null;
         try {
             List<NetworkInterface> interfaces = Collections.list(NetworkInterface.getNetworkInterfaces());
-            // Pass 1: Strictly prefer Hotspot / Wi-Fi interfaces (wlan, ap, swlan)
             for (NetworkInterface intf : interfaces) {
                 if (!intf.isUp() || intf.isLoopback()) continue;
                 String name = intf.getName().toLowerCase();
