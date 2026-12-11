@@ -13,19 +13,19 @@
   <div id="lobby-screen" class="overlay">
     <div class="card">
       <h1>AR GUNFIGHT <span>1v1</span></h1>
-      <p class="subtitle">Connect both phones to the same Wi-Fi or Hotspot</p>
+      <p class="subtitle">Create or join a 4-digit room code</p>
 
       <div class="lobby-actions">
-        <button id="btn-host" class="btn primary">HOST MATCH</button>
+        <button id="btn-host" class="btn primary">CREATE ROOM</button>
         <div id="host-info" class="hidden">
-          <div class="ip-box">Host IP: <strong id="host-ip-display">Detecting...</strong></div>
-          <p class="status-text">Waiting for opponent to join...</p>
+          <div class="ip-box">Room Code: <strong id="room-code-display">----</strong></div>
+          <p class="status-text">Tell your friend to enter this code...</p>
         </div>
 
         <div class="divider">OR</div>
 
-        <input id="input-host-ip" type="text" placeholder="Enter Host IP (e.g. 192.168.43.1)" />
-        <button id="btn-join" class="btn secondary">JOIN MATCH</button>
+        <input id="input-room-code" type="number" inputmode="numeric" maxlength="4" placeholder="Enter 4-digit Room Code" />
+        <button id="btn-join" class="btn secondary">JOIN ROOM</button>
       </div>
       <p id="lobby-status" class="status-text"></p>
     </div>
@@ -34,8 +34,8 @@
   <div id="hud" class="hidden">
     <div class="top-bar">
       <div class="pill" id="ai-status">VISION: LOADING AI...</div>
-      <div class="compass-pill" id="compass-display">HDG 000°</div>
-      <div class="pill" id="conn-status">LAN LIVE</div>
+      <div class="compass-pill" id="compass-display">ROOM ----</div>
+      <div class="pill" id="conn-status">LIVE SYNC</div>
     </div>
 
     <div id="crosshair">
@@ -66,7 +66,7 @@
 
       <div class="weapon-controls">
         <button id="btn-switch" class="hud-btn">
-          <span id="weapon-name">GLOCK 19</span>
+          <span id="weapon-name">PISTOL</span>
           <small id="ammo-count">15 / 15</small>
         </button>
         <button id="btn-reload" class="hud-btn">RELOAD</button>

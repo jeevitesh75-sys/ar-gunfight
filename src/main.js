@@ -2,9 +2,9 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import * as tf from '@tensorflow/tfjs';
 import * as cocoSsd from '@tensorflow-models/coco-ssd';
-import { registerPlugin } from '@capacitor/core';
 
-const LocalServer = registerPlugin('LocalServer');
+// Fast serverless relay via ntfy.sh pub/sub topic per 4-digit room code (zero port/IP issues)
+const RELAY_BASE = 'https://ntfy.sh';
 
 const state = {
   hp: 100,
@@ -12,8 +12,9 @@ const state = {
   currentWeapon: 'pistol',
   reloading: false,
   inMatch: false,
-  isHost: false,
-  ws: null,
+  roomCode: '',
+  playerId: 'p_' + Math.random().toString(36).slice(2, 8),
+  eventSource: null,
   detector: null,
   latestDetections: [],
   fireInterval: null,
@@ -231,46 +232,67 @@ function switchWeapon() {
   updateHUD();
 }
 
-function sendPacket(obj) {
-  const raw = JSON.stringify(obj);
-  if (state.isHost) {
-    LocalServer.sendToClient({ payload: raw }).catch(() => {});
-  } else if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-    state.ws.send(raw);
-  }
+function topicName() {
+  return `jeevitesh-argunfight-${state.roomCode}`;
 }
 
-function handleIncomingMessage(raw) {
+async function sendPacket(obj) {
+  if (!state.roomCode) return;
+  const body = JSON.stringify({ ...obj, sender: state.playerId });
   try {
-    const msg = JSON.parse(raw);
-    if (msg.type === 'JOINED' && !state.inMatch) {
-      startMatch();
-    } else if (msg.type === 'HIT') {
-      applyDamage(msg.damage);
-    } else if (msg.type === 'ELIMINATED') {
-      endRound(true);
-    } else if (msg.type === 'REMATCH') {
-      resetRound();
-    }
+    await fetch(`${RELAY_BASE}/${topicName()}`, {
+      method: 'POST',
+      body
+    });
   } catch (_) {}
 }
 
-function connectSocket(ip) {
-  const url = `ws://${ip}:8765`;
-  const ws = new WebSocket(url);
-  state.ws = ws;
+function joinRoomStream(code, isCreator) {
+  state.roomCode = code;
+  document.getElementById('compass-display').textContent = `ROOM ${code}`;
 
-  ws.onopen = () => {
-    sendPacket({ type: 'JOINED' });
-    startMatch();
+  if (state.eventSource) {
+    state.eventSource.close();
+  }
+
+  const es = new EventSource(`${RELAY_BASE}/${topicName()}/sse`);
+  state.eventSource = es;
+
+  es.onopen = () => {
+    if (!isCreator) {
+      sendPacket({ type: 'JOINED' });
+      startMatch();
+    } else {
+      document.getElementById('lobby-status').textContent = 'Room live! Waiting for friend to enter code...';
+    }
   };
 
-  ws.onmessage = (event) => {
-    handleIncomingMessage(event.data);
+  es.onmessage = (event) => {
+    try {
+      const wrapper = JSON.parse(event.data);
+      if (!wrapper.message) return;
+      const msg = JSON.parse(wrapper.message);
+      if (msg.sender === state.playerId) return;
+
+      if (msg.type === 'JOINED') {
+        if (!state.inMatch) {
+          sendPacket({ type: 'READY' });
+          startMatch();
+        }
+      } else if (msg.type === 'READY' && !state.inMatch) {
+        startMatch();
+      } else if (msg.type === 'HIT') {
+        applyDamage(msg.damage);
+      } else if (msg.type === 'ELIMINATED') {
+        endRound(true);
+      } else if (msg.type === 'REMATCH') {
+        resetRound();
+      }
+    } catch (_) {}
   };
 
-  ws.onerror = () => {
-    document.getElementById('lobby-status').textContent = `Could not reach ws://${ip}:8765. Check Hotspot IP.`;
+  es.onerror = () => {
+    document.getElementById('lobby-status').textContent = 'Reconnecting to room...';
   };
 }
 
@@ -319,28 +341,21 @@ function resetRound() {
   startMatch();
 }
 
-document.getElementById('btn-host').addEventListener('click', async () => {
-  try {
-    state.isHost = true;
-    await LocalServer.removeAllListeners();
-    await LocalServer.addListener('message', (data) => {
-      if (data && data.payload) handleIncomingMessage(data.payload);
-    });
-    const res = await LocalServer.startServer({ port: 8765 });
-    document.getElementById('host-info').classList.remove('hidden');
-    document.getElementById('host-ip-display').textContent = res.ip;
-    document.getElementById('lobby-status').textContent = 'Server ready! Waiting for friend...';
-  } catch (e) {
-    document.getElementById('lobby-status').textContent = 'Host error: ' + e.message;
-  }
+document.getElementById('btn-host').addEventListener('click', () => {
+  const code = String(Math.floor(1000 + Math.random() * 9000));
+  document.getElementById('host-info').classList.remove('hidden');
+  document.getElementById('room-code-display').textContent = code;
+  joinRoomStream(code, true);
 });
 
 document.getElementById('btn-join').addEventListener('click', () => {
-  const ip = document.getElementById('input-host-ip').value.trim();
-  if (!ip) return;
-  state.isHost = false;
-  document.getElementById('lobby-status').textContent = `Connecting to ${ip}...`;
-  connectSocket(ip);
+  const code = document.getElementById('input-room-code').value.trim();
+  if (code.length !== 4) {
+    document.getElementById('lobby-status').textContent = 'Enter a valid 4-digit code.';
+    return;
+  }
+  document.getElementById('lobby-status').textContent = `Joining room ${code}...`;
+  joinRoomStream(code, false);
 });
 
 const fireBtn = document.getElementById('btn-fire');
@@ -361,13 +376,6 @@ document.getElementById('btn-switch').addEventListener('click', switchWeapon);
 document.getElementById('btn-rematch').addEventListener('click', () => {
   sendPacket({ type: 'REMATCH' });
   resetRound();
-});
-
-window.addEventListener('deviceorientation', (e) => {
-  if (e.alpha !== null) {
-    const deg = Math.round(360 - e.alpha);
-    document.getElementById('compass-display').textContent = `HDG ${String(deg).padStart(3, '0')}°`;
-  }
 });
 
 function animate() {
