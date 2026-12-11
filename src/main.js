@@ -3,8 +3,81 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import * as tf from '@tensorflow/tfjs';
 import * as cocoSsd from '@tensorflow-models/coco-ssd';
 
-// Low-latency bi-directional WebSocket relay filtered by 4-digit room code
-const RELAY_WS_URL = 'wss://socketsbay.com/wss/v2/1/demo/';
+// Free public MQTT-over-WSS brokers. We connect to ALL of them at once for redundancy
+// (messages are de-duplicated), so both phones always meet on at least one.
+const BROKERS = [
+  'wss://broker.hivemq.com:8884/mqtt',
+  'wss://broker.emqx.io:8084/mqtt',
+  'wss://test.mosquitto.org:8081'
+];
+const TOPIC_PREFIX = 'jeevitesh-argunfight-v1/room/';
+
+// Minimal MQTT 3.1.1 client (QoS 0) over WebSocket - no extra dependency
+class MiniMqtt {
+  constructor(url, topic, onMessage, onState) {
+    this.url = url; this.topic = topic; this.onMessage = onMessage; this.onState = onState;
+    this.ready = false; this.closed = false; this.buf = new Uint8Array(0);
+    this.enc = new TextEncoder(); this.dec = new TextDecoder();
+    this.connect();
+  }
+  str(s) { const b = this.enc.encode(s); const o = new Uint8Array(2 + b.length); o[0] = b.length >> 8; o[1] = b.length & 255; o.set(b, 2); return o; }
+  pkt(hdr, parts) {
+    let len = 0; parts.forEach(p => len += p.length);
+    const rl = []; let x = len;
+    do { let d = x % 128; x = Math.floor(x / 128); if (x > 0) d |= 128; rl.push(d); } while (x > 0);
+    const out = new Uint8Array(1 + rl.length + len);
+    out[0] = hdr; out.set(rl, 1);
+    let o = 1 + rl.length; parts.forEach(p => { out.set(p, o); o += p.length; });
+    return out;
+  }
+  raw(u8) { if (this.ws && this.ws.readyState === 1) this.ws.send(u8); }
+  connect() {
+    if (this.closed) return;
+    let ws;
+    try { ws = new WebSocket(this.url, 'mqtt'); } catch (_) { return this.retry(); }
+    this.ws = ws; ws.binaryType = 'arraybuffer'; this.buf = new Uint8Array(0);
+    ws.onopen = () => {
+      this.raw(this.pkt(0x10, [new Uint8Array([0, 4, 77, 81, 84, 84, 4, 2, 0, 30]), this.str('ag_' + Math.random().toString(36).slice(2, 10))]));
+    };
+    ws.onmessage = (e) => {
+      const add = new Uint8Array(e.data);
+      const n = new Uint8Array(this.buf.length + add.length); n.set(this.buf); n.set(add, this.buf.length); this.buf = n;
+      this.parse();
+    };
+    ws.onclose = ws.onerror = () => {
+      if (this.ws !== ws) return;
+      this.ws = null; clearInterval(this.ping);
+      if (this.ready) { this.ready = false; this.onState(false); }
+      try { ws.close(); } catch (_) {}
+      this.retry();
+    };
+  }
+  retry() { if (!this.closed) setTimeout(() => this.connect(), 1500); }
+  parse() {
+    while (this.buf.length >= 2) {
+      const d = this.buf;
+      let mult = 1, rl = 0, i = 1, byte;
+      do { if (i >= d.length) return; byte = d[i++]; rl += (byte & 127) * mult; mult *= 128; } while (byte & 128);
+      if (d.length < i + rl) return;
+      const type = d[0] >> 4, body = d.subarray(i, i + rl), hdr = d[0];
+      this.buf = d.slice(i + rl);
+      if (type === 2) { // CONNACK
+        if (body[1] === 0) this.raw(this.pkt(0x82, [new Uint8Array([0, 1]), this.str(this.topic), new Uint8Array([0])]));
+      } else if (type === 9) { // SUBACK
+        if (!this.ready) {
+          this.ready = true; this.onState(true);
+          this.ping = setInterval(() => this.raw(new Uint8Array([0xC0, 0])), 20000);
+        }
+      } else if (type === 3) { // PUBLISH
+        const tl = (body[0] << 8) | body[1];
+        let p = 2 + tl; if (((hdr >> 1) & 3) > 0) p += 2;
+        try { this.onMessage(this.dec.decode(body.subarray(p))); } catch (_) {}
+      }
+    }
+  }
+  publish(text) { if (this.ready) this.raw(this.pkt(0x30, [this.str(this.topic), this.enc.encode(text)])); }
+  close() { this.closed = true; clearInterval(this.ping); try { this.ws && this.ws.close(); } catch (_) {} }
+}
 
 const state = {
   hp: 100,
@@ -14,7 +87,7 @@ const state = {
   inMatch: false,
   roomCode: '',
   playerId: 'p_' + Math.random().toString(36).slice(2, 8),
-  ws: null,
+  isCreator: false,
   detector: null,
   latestDetections: [],
   fireInterval: null,
@@ -54,64 +127,82 @@ scene.add(dirLight);
 
 // Positioned cleanly in bottom-right FPS view without covering center crosshair
 const weaponAnchor = new THREE.Group();
-weaponAnchor.position.set(0.24, -0.34, -0.58);
+weaponAnchor.position.set(0, 0, 0);
 camera.add(weaponAnchor);
 scene.add(camera);
 
 let rigModel = null;
-let pistolModel = null;
 let smgModel = null;
 let mixer = null;
 const actions = {};
 const clock = new THREE.Clock();
 const loader = new GLTFLoader();
 
+let gunMeshes = [];
+let gunCenter = new THREE.Vector3(0.17, -0.19, -0.55);
+let recoil = 0;
+
 function loadModels() {
   loader.load('/models/fps_rig.glb', (gltf) => {
     rigModel = gltf.scene;
-    rigModel.scale.set(0.48, 0.48, 0.48);
-    // Face forward along -Z (fixes sideways arms blocking screen)
-    rigModel.rotation.set(0, 0, 0);
-    rigModel.position.set(0.05, -0.12, 0.12);
+    // Rig forward axis is +X in the GLB -> rotate so it points down -Z (away from camera)
+    rigModel.rotation.set(0, Math.PI / 2, 0);
+    rigModel.traverse((o) => {
+      if (o.isMesh) {
+        o.frustumCulled = false;
+        if (/^Glock19/i.test(o.name)) gunMeshes.push(o);
+      }
+    });
     weaponAnchor.add(rigModel);
 
     mixer = new THREE.AnimationMixer(rigModel);
-    gltf.animations.forEach((clip) => {
-      actions[clip.name] = mixer.clipAction(clip);
-    });
-
-    const idleClip = actions['Armature|Idle'] || actions['Idle'] || actions['Armature|Grip'] || Object.values(actions)[0];
+    gltf.animations.forEach((clip) => { actions[clip.name] = mixer.clipAction(clip); });
+    const idleClip = actions['Armature|Idle'] || actions['Idle'] || Object.values(actions)[0];
     if (idleClip) idleClip.play();
+    mixer.update(0);
 
-    let handBone = null;
-    rigModel.traverse((obj) => {
-      if (obj.isBone && /hand.*r|r.*hand|righthand|weapon/i.test(obj.name)) {
-        handBone = obj;
-      }
-    });
-    const mountTarget = handBone || weaponAnchor;
+    // Auto-fit: the rig is ~10 units wide in raw units, so scale it from the pistol size
+    const gunBox = () => {
+      rigModel.updateMatrixWorld(true);
+      const bx = new THREE.Box3();
+      (gunMeshes.length ? gunMeshes : [rigModel]).forEach(m => bx.union(new THREE.Box3().setFromObject(m, true)));
+      return bx;
+    };
+    rigModel.scale.setScalar(1);
+    let gb = gunBox();
+    let gs = gb.getSize(new THREE.Vector3());
+    const gunLen = Math.max(gs.x, gs.z, 0.0001);
+    const s = 0.2 / gunLen; // pistol ~20cm long in front of the camera
+    rigModel.scale.setScalar(s);
+    gb = gunBox();
+    const gc = gb.getCenter(new THREE.Vector3());
+    // Put the gun in the lower-right, clear of the centre crosshair
+    rigModel.position.add(new THREE.Vector3(0.17, -0.19, -0.55).sub(gc));
+    rigModel.updateMatrixWorld(true);
 
-    loader.load('/models/pistol.glb', (pGltf) => {
-      pistolModel = pGltf.scene;
-      pistolModel.scale.setScalar(handBone ? 0.32 : 0.22);
-      if (!handBone) {
-        pistolModel.rotation.set(0, 0, 0);
-        pistolModel.position.set(0.0, 0.06, -0.18);
-      }
-      mountTarget.add(pistolModel);
-    });
-
+    // SMG: standalone model placed over the gun position
     loader.load('/models/smg.glb', (sGltf) => {
       smgModel = sGltf.scene;
-      smgModel.scale.setScalar(handBone ? 0.32 : 0.22);
-      if (!handBone) {
-        smgModel.rotation.set(0, 0, 0);
-        smgModel.position.set(0.0, 0.06, -0.22);
-      }
-      smgModel.visible = false;
-      mountTarget.add(smgModel);
+      smgModel.traverse(o => { if (o.isMesh) o.frustumCulled = false; });
+      smgModel.rotation.set(0, Math.PI / 2, 0);
+      smgModel.scale.setScalar(1);
+      smgModel.updateMatrixWorld(true);
+      const sb = new THREE.Box3().setFromObject(smgModel);
+      const ss = sb.getSize(new THREE.Vector3());
+      smgModel.scale.setScalar((0.34) / Math.max(ss.x, ss.z, 0.0001));
+      smgModel.updateMatrixWorld(true);
+      const sc = new THREE.Box3().setFromObject(smgModel).getCenter(new THREE.Vector3());
+      smgModel.position.add(new THREE.Vector3(0.17, -0.17, -0.55).sub(sc));
+      smgModel.visible = state.currentWeapon === 'smg';
+      weaponAnchor.add(smgModel);
     });
   });
+}
+
+function applyWeaponVisibility() {
+  const smg = state.currentWeapon === 'smg';
+  gunMeshes.forEach(m => { m.visible = !smg; });
+  if (smgModel) smgModel.visible = smg;
 }
 
 function playRigAnim(type) {
@@ -151,8 +242,10 @@ async function initCameraAndAI() {
 function startDetectionTimer() {
   if (state.aiTimer) clearInterval(state.aiTimer);
   // Run every 320ms on 256x192 canvas so 3D render & touch stay 60 FPS
+  let busy = false;
   state.aiTimer = setInterval(async () => {
-    if (!state.detector || video.readyState < 2 || !state.inMatch) return;
+    if (busy || !state.detector || video.readyState < 2 || !state.inMatch) return;
+    busy = true;
     try {
       aiCtx.drawImage(video, 0, 0, aiCanvas.width, aiCanvas.height);
       const preds = await state.detector.detect(aiCanvas, 2, 0.45);
@@ -160,6 +253,7 @@ function startDetectionTimer() {
       const hasTarget = checkCrosshairHit().hit;
       document.getElementById('target-badge').classList.toggle('hidden', !hasTarget);
     } catch (_) {}
+    busy = false;
   }, 320);
 }
 
@@ -208,8 +302,7 @@ function shoot() {
   updateHUD();
 
   playRigAnim('shoot');
-  weaponAnchor.position.z = -0.51;
-  setTimeout(() => { weaponAnchor.position.z = -0.58; }, 75);
+  recoil = state.currentWeapon === 'smg' ? 0.02 : 0.035;
 
   const result = checkCrosshairHit();
   if (result.hit) {
@@ -243,70 +336,104 @@ function reload() {
 function switchWeapon() {
   if (state.reloading) return;
   state.currentWeapon = state.currentWeapon === 'pistol' ? 'smg' : 'pistol';
-  if (pistolModel) pistolModel.visible = state.currentWeapon === 'pistol';
-  if (smgModel) smgModel.visible = state.currentWeapon === 'smg';
+  applyWeaponVisibility();
   updateHUD();
 }
 
-function sendPacket(obj) {
-  if (!state.roomCode || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
-  state.ws.send(JSON.stringify({
-    ...obj,
-    room: state.roomCode,
-    sender: state.playerId
-  }));
+// ---------- Reliable multiplayer layer (ACK + retry + dedupe over redundant brokers) ----------
+const net = { clients: [], seen: new Set(), pending: new Map(), counter: 0, connectedCount: 0, handshakeTimer: null };
+
+function rawSend(obj) {
+  const txt = JSON.stringify({ ...obj, room: state.roomCode, sender: state.playerId });
+  net.clients.forEach(c => c.publish(txt));
+}
+
+// reliable=true: resend every 250ms (max ~4s) until the other phone ACKs it
+function sendPacket(obj, reliable = true, maxTries = 16) {
+  if (!state.roomCode) return;
+  if (!reliable) return rawSend(obj);
+  const id = state.playerId + '_' + (++net.counter);
+  const pkt = { ...obj, id };
+  let tries = 0;
+  const attempt = () => {
+    if (!net.pending.has(id)) return;
+    if (tries++ >= maxTries) { net.pending.delete(id); if (pkt.type === 'JOINED') onNoHost(); return; }
+    rawSend(pkt);
+    net.pending.get(id).t = setTimeout(attempt, 250);
+  };
+  net.pending.set(id, { t: null });
+  attempt();
+}
+
+function onNoHost() {
+  if (!state.inMatch) document.getElementById('lobby-status').textContent = 'No host found in room ' + state.roomCode + '. Check the code and try again.';
+}
+
+function handleMessage(text) {
+  let msg;
+  try { msg = JSON.parse(text); } catch (_) { return; }
+  if (!msg || msg.room !== state.roomCode || msg.sender === state.playerId) return;
+
+  if (msg.type === 'ACK') {
+    const p = net.pending.get(msg.ack);
+    if (p) { clearTimeout(p.t); net.pending.delete(msg.ack); }
+    return;
+  }
+  if (msg.id) {
+    rawSend({ type: 'ACK', ack: msg.id });          // always ACK (even duplicates)
+    if (net.seen.has(msg.id)) return;               // already processed -> ignore
+    net.seen.add(msg.id);
+    if (net.seen.size > 500) net.seen.delete(net.seen.values().next().value);
+  }
+
+  if (msg.type === 'JOINED') {
+    if (!state.isCreator) return;
+    sendPacket({ type: 'READY' });
+    if (!state.inMatch) startMatch();
+  } else if (msg.type === 'READY') {
+    if (!state.inMatch) startMatch();
+  } else if (msg.type === 'HIT') {
+    applyDamage(Number(msg.damage) || 20);
+  } else if (msg.type === 'ELIMINATED') {
+    endRound(true);
+  } else if (msg.type === 'REMATCH') {
+    resetRound();
+  }
 }
 
 function connectRoomSocket(code, isCreator) {
+  net.clients.forEach(c => c.close());
+  net.clients = []; net.pending.forEach(p => clearTimeout(p.t)); net.pending.clear();
+  clearTimeout(net.handshakeTimer);
   state.roomCode = code;
+  state.isCreator = isCreator;
+  net.connectedCount = 0;
   document.getElementById('compass-display').textContent = `ROOM ${code}`;
+  document.getElementById('conn-status').textContent = 'CONNECTING...';
+  const lobbyStatus = document.getElementById('lobby-status');
+  let handshakeSent = false;
 
-  if (state.ws) {
-    try { state.ws.close(); } catch (_) {}
-  }
-
-  const ws = new WebSocket(RELAY_WS_URL);
-  state.ws = ws;
-
-  ws.onopen = () => {
-    document.getElementById('conn-status').textContent = 'LIVE SYNC';
-    if (!isCreator) {
-      sendPacket({ type: 'JOINED' });
-      startMatch();
-    } else {
-      document.getElementById('lobby-status').textContent = 'Room live! Waiting for friend...';
-    }
-  };
-
-  ws.onmessage = (event) => {
-    try {
-      const msg = JSON.parse(event.data);
-      // Ignore messages from other rooms or from ourselves
-      if (msg.room !== state.roomCode || msg.sender === state.playerId) return;
-
-      if (msg.type === 'JOINED') {
-        sendPacket({ type: 'READY' });
-        if (!state.inMatch) startMatch();
-      } else if (msg.type === 'READY') {
-        if (!state.inMatch) startMatch();
-      } else if (msg.type === 'HIT') {
-        // Ensure match is active if hit arrives right after join
-        if (!state.inMatch && roundOver.classList.contains('hidden')) startMatch();
-        applyDamage(Number(msg.damage) || 20);
-      } else if (msg.type === 'ELIMINATED') {
-        endRound(true);
-      } else if (msg.type === 'REMATCH') {
-        resetRound();
+  const onState = () => {
+    const up = net.clients.filter(c => c.ready).length;
+    document.getElementById('conn-status').textContent = up ? 'LIVE SYNC' : 'RECONNECTING...';
+    if (up && !handshakeSent) {
+      handshakeSent = true;
+      if (isCreator) {
+        lobbyStatus.textContent = 'Room live! Waiting for friend...';
+      } else {
+        lobbyStatus.textContent = 'Connected, finding host...';
+        sendPacket({ type: 'JOINED' }, true, 40); // keep trying ~10s
       }
-    } catch (_) {}
-  };
-
-  ws.onclose = () => {
-    document.getElementById('conn-status').textContent = 'RECONNECTING...';
-    if (state.roomCode) {
-      setTimeout(() => connectRoomSocket(state.roomCode, isCreator), 1000);
     }
   };
+
+  BROKERS.forEach(url => {
+    net.clients.push(new MiniMqtt(url, TOPIC_PREFIX + code, handleMessage, onState));
+  });
+
+  net.handshakeTimer = setTimeout(() => {
+    if (!net.clients.some(c => c.ready)) lobbyStatus.textContent = 'Cannot reach game server. Check your internet / try mobile data.';
+  }, 9000);
 }
 
 function applyDamage(dmg) {
@@ -393,11 +520,11 @@ document.getElementById('btn-rematch').addEventListener('click', () => {
 
 function animate() {
   requestAnimationFrame(animate);
-  const delta = clock.getDelta();
+  const delta = Math.min(clock.getDelta(), 0.05);
   if (mixer) mixer.update(delta);
-
+  recoil *= 0.82;
   const t = performance.now() * 0.0025;
-  weaponAnchor.position.y = -0.34 + Math.sin(t) * 0.003;
+  weaponAnchor.position.set(0, Math.sin(t) * 0.002, recoil);
   renderer.render(scene, camera);
 }
 
