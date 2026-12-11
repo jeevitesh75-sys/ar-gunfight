@@ -67,44 +67,20 @@ jobs:
           }
           JAVA
 
-          sed -i 's/<application /<application android:usesCleartextTraffic="true" android:networkSecurityConfig="@xml/network_security_config" android:networkSecurityConfig="@xml/network_security_config" /' android/app/src/main/AndroidManifest.xml
           mkdir -p android/app/src/main/res/xml
           cat << 'XML' > android/app/src/main/res/xml/network_security_config.xml
           <?xml version="1.0" encoding="utf-8"?>
           <network-security-config>
               <base-config cleartextTrafficPermitted="true">
-                  <trust-anchors><certificates src="system" /></trust-anchors>
+                  <trust-anchors>
+                      <certificates src="system" />
+                  </trust-anchors>
               </base-config>
           </network-security-config>
           XML
-          mkdir -p android/app/src/main/res/xml
-          cat << 'XML' > android/app/src/main/res/xml/network_security_config.xml
-          <?xml version="1.0" encoding="utf-8"?>
-          <network-security-config>
-              <base-config cleartextTrafficPermitted="true">
-                  <trust-anchors><certificates src="system" /></trust-anchors>
-              </base-config>
-          </network-security-config>
-          XML
+
+          sed -i 's/<application /<application android:usesCleartextTraffic="true" android:networkSecurityConfig="@xml\/network_security_config" /' android/app/src/main/AndroidManifest.xml
           sed -i '/<uses-permission android:name="android.permission.INTERNET" \/>/a \    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />\n    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />' android/app/src/main/AndroidManifest.xml
-          mkdir -p android/app/src/main/res/xml
-          cat << 'XML' > android/app/src/main/res/xml/network_security_config.xml
-          <?xml version="1.0" encoding="utf-8"?>
-          <network-security-config>
-              <base-config cleartextTrafficPermitted="true">
-                  <trust-anchors><certificates src="system" /></trust-anchors>
-              </base-config>
-          </network-security-config>
-          XML
-          mkdir -p android/app/src/main/res/xml
-          cat << 'XML' > android/app/src/main/res/xml/network_security_config.xml
-          <?xml version="1.0" encoding="utf-8"?>
-          <network-security-config>
-              <base-config cleartextTrafficPermitted="true">
-                  <trust-anchors><certificates src="system" /></trust-anchors>
-              </base-config>
-          </network-security-config>
-          XML
 
       - name: Build Debug APK
         run: |
