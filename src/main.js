@@ -3,8 +3,8 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import * as tf from '@tensorflow/tfjs';
 import * as cocoSsd from '@tensorflow-models/coco-ssd';
 
-// Fast serverless relay via ntfy.sh pub/sub topic per 4-digit room code (zero port/IP issues)
-const RELAY_BASE = 'https://ntfy.sh';
+// Low-latency bi-directional WebSocket relay filtered by 4-digit room code
+const RELAY_WS_URL = 'wss://socketsbay.com/wss/v2/1/demo/';
 
 const state = {
   hp: 100,
@@ -14,10 +14,11 @@ const state = {
   inMatch: false,
   roomCode: '',
   playerId: 'p_' + Math.random().toString(36).slice(2, 8),
-  eventSource: null,
+  ws: null,
   detector: null,
   latestDetections: [],
   fireInterval: null,
+  aiTimer: null,
   weapons: {
     pistol: { name: 'PISTOL',  ammo: 15, maxAmmo: 15, damage: 24, headshotMult: 1.8, auto: false, rateMs: 220 },
     smg:    { name: 'TAC SMG', ammo: 30, maxAmmo: 30, damage: 14, headshotMult: 1.5, auto: true,  rateMs: 110 }
@@ -30,22 +31,30 @@ const lobbyScreen = document.getElementById('lobby-screen');
 const hud = document.getElementById('hud');
 const roundOver = document.getElementById('round-over');
 
+// Offscreen lightweight canvas for fast AI detection without lagging main UI
+const aiCanvas = document.createElement('canvas');
+aiCanvas.width = 256;
+aiCanvas.height = 192;
+const aiCtx = aiCanvas.getContext('2d', { willReadFrequently: false });
+
+// Optimized Three.js setup (1x pixel ratio, no heavy AA)
 const scene = new THREE.Scene();
-const camera = new THREE.PerspectiveCamera(65, window.innerWidth / window.innerHeight, 0.05, 50);
+const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.05, 30);
 camera.position.set(0, 0, 0);
 
-const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true });
+const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: false, powerPreference: 'high-performance' });
 renderer.setSize(window.innerWidth, window.innerHeight);
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setPixelRatio(1);
 
 const hemiLight = new THREE.HemisphereLight(0xffffff, 0x334155, 1.5);
 scene.add(hemiLight);
-const dirLight = new THREE.DirectionalLight(0xffffff, 1.8);
+const dirLight = new THREE.DirectionalLight(0xffffff, 1.6);
 dirLight.position.set(1.5, 3, 2);
 scene.add(dirLight);
 
+// Positioned cleanly in bottom-right FPS view without covering center crosshair
 const weaponAnchor = new THREE.Group();
-weaponAnchor.position.set(0.18, -0.28, -0.45);
+weaponAnchor.position.set(0.24, -0.34, -0.58);
 camera.add(weaponAnchor);
 scene.add(camera);
 
@@ -60,8 +69,10 @@ const loader = new GLTFLoader();
 function loadModels() {
   loader.load('/models/fps_rig.glb', (gltf) => {
     rigModel = gltf.scene;
-    rigModel.scale.set(0.85, 0.85, 0.85);
-    rigModel.rotation.y = Math.PI;
+    rigModel.scale.set(0.48, 0.48, 0.48);
+    // Face forward along -Z (fixes sideways arms blocking screen)
+    rigModel.rotation.set(0, 0, 0);
+    rigModel.position.set(0.05, -0.12, 0.12);
     weaponAnchor.add(rigModel);
 
     mixer = new THREE.AnimationMixer(rigModel);
@@ -82,20 +93,20 @@ function loadModels() {
 
     loader.load('/models/pistol.glb', (pGltf) => {
       pistolModel = pGltf.scene;
-      pistolModel.scale.setScalar(handBone ? 0.35 : 0.25);
+      pistolModel.scale.setScalar(handBone ? 0.32 : 0.22);
       if (!handBone) {
-        pistolModel.rotation.y = Math.PI;
-        pistolModel.position.set(0.02, 0.04, -0.12);
+        pistolModel.rotation.set(0, 0, 0);
+        pistolModel.position.set(0.0, 0.06, -0.18);
       }
       mountTarget.add(pistolModel);
     });
 
     loader.load('/models/smg.glb', (sGltf) => {
       smgModel = sGltf.scene;
-      smgModel.scale.setScalar(handBone ? 0.35 : 0.25);
+      smgModel.scale.setScalar(handBone ? 0.32 : 0.22);
       if (!handBone) {
-        smgModel.rotation.y = Math.PI;
-        smgModel.position.set(0.02, 0.04, -0.16);
+        smgModel.rotation.set(0, 0, 0);
+        smgModel.position.set(0.0, 0.06, -0.22);
       }
       smgModel.visible = false;
       mountTarget.add(smgModel);
@@ -117,7 +128,7 @@ function playRigAnim(type) {
 async function initCameraAndAI() {
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: 'environment', width: { ideal: 640 }, height: { ideal: 480 } },
+      video: { facingMode: 'environment', width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 30 } },
       audio: false
     });
     video.srcObject = stream;
@@ -127,41 +138,46 @@ async function initCameraAndAI() {
   }
 
   try {
+    await tf.setBackend('webgl');
     await tf.ready();
     state.detector = await cocoSsd.load({ base: 'lite_mobilenet_v2' });
     document.getElementById('ai-status').textContent = 'VISION: AI READY';
-    runDetectionLoop();
+    startDetectionTimer();
   } catch (err) {
     document.getElementById('ai-status').textContent = 'VISION: FALLBACK';
   }
 }
 
-async function runDetectionLoop() {
-  if (state.detector && video.readyState >= 2 && state.inMatch) {
+function startDetectionTimer() {
+  if (state.aiTimer) clearInterval(state.aiTimer);
+  // Run every 320ms on 256x192 canvas so 3D render & touch stay 60 FPS
+  state.aiTimer = setInterval(async () => {
+    if (!state.detector || video.readyState < 2 || !state.inMatch) return;
     try {
-      const preds = await state.detector.detect(video, 3, 0.45);
+      aiCtx.drawImage(video, 0, 0, aiCanvas.width, aiCanvas.height);
+      const preds = await state.detector.detect(aiCanvas, 2, 0.45);
       state.latestDetections = preds.filter(p => p.class === 'person');
       const hasTarget = checkCrosshairHit().hit;
       document.getElementById('target-badge').classList.toggle('hidden', !hasTarget);
     } catch (_) {}
-  }
-  setTimeout(runDetectionLoop, 70);
+  }, 320);
 }
 
 function checkCrosshairHit() {
-  if (!video.videoWidth || !video.videoHeight) return { hit: false, headshot: false };
-  const cx = video.videoWidth * 0.5;
-  const cy = video.videoHeight * 0.5;
-  const toleranceX = video.videoWidth * 0.04;
-  const toleranceY = video.videoHeight * 0.04;
+  const wTotal = aiCanvas.width;
+  const hTotal = aiCanvas.height;
+  const cx = wTotal * 0.5;
+  const cy = hTotal * 0.5;
+  const tolX = wTotal * 0.06;
+  const tolY = hTotal * 0.06;
 
   for (const person of state.latestDetections) {
     const [x, y, w, h] = person.bbox;
     if (
-      cx >= x - toleranceX &&
-      cx <= x + w + toleranceX &&
-      cy >= y - toleranceY &&
-      cy <= y + h + toleranceY
+      cx >= x - tolX &&
+      cx <= x + w + tolX &&
+      cy >= y - tolY &&
+      cy <= y + h + tolY
     ) {
       const headshot = cy <= y + h * 0.25;
       return { hit: true, headshot };
@@ -192,8 +208,8 @@ function shoot() {
   updateHUD();
 
   playRigAnim('shoot');
-  weaponAnchor.position.z = -0.38;
-  setTimeout(() => { weaponAnchor.position.z = -0.45; }, 80);
+  weaponAnchor.position.z = -0.51;
+  setTimeout(() => { weaponAnchor.position.z = -0.58; }, 75);
 
   const result = checkCrosshairHit();
   if (result.hit) {
@@ -206,7 +222,7 @@ function shoot() {
 function showHitmarker() {
   const hm = document.getElementById('hitmarker');
   hm.classList.remove('hidden');
-  setTimeout(() => hm.classList.add('hidden'), 140);
+  setTimeout(() => hm.classList.add('hidden'), 130);
 }
 
 function reload() {
@@ -221,7 +237,7 @@ function reload() {
     w.ammo = w.maxAmmo;
     state.reloading = false;
     updateHUD();
-  }, 1200);
+  }, 1100);
 }
 
 function switchWeapon() {
@@ -232,57 +248,51 @@ function switchWeapon() {
   updateHUD();
 }
 
-function topicName() {
-  return `jeevitesh-argunfight-${state.roomCode}`;
+function sendPacket(obj) {
+  if (!state.roomCode || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+  state.ws.send(JSON.stringify({
+    ...obj,
+    room: state.roomCode,
+    sender: state.playerId
+  }));
 }
 
-async function sendPacket(obj) {
-  if (!state.roomCode) return;
-  const body = JSON.stringify({ ...obj, sender: state.playerId });
-  try {
-    await fetch(`${RELAY_BASE}/${topicName()}`, {
-      method: 'POST',
-      body
-    });
-  } catch (_) {}
-}
-
-function joinRoomStream(code, isCreator) {
+function connectRoomSocket(code, isCreator) {
   state.roomCode = code;
   document.getElementById('compass-display').textContent = `ROOM ${code}`;
 
-  if (state.eventSource) {
-    state.eventSource.close();
+  if (state.ws) {
+    try { state.ws.close(); } catch (_) {}
   }
 
-  const es = new EventSource(`${RELAY_BASE}/${topicName()}/sse`);
-  state.eventSource = es;
+  const ws = new WebSocket(RELAY_WS_URL);
+  state.ws = ws;
 
-  es.onopen = () => {
+  ws.onopen = () => {
+    document.getElementById('conn-status').textContent = 'LIVE SYNC';
     if (!isCreator) {
       sendPacket({ type: 'JOINED' });
       startMatch();
     } else {
-      document.getElementById('lobby-status').textContent = 'Room live! Waiting for friend to enter code...';
+      document.getElementById('lobby-status').textContent = 'Room live! Waiting for friend...';
     }
   };
 
-  es.onmessage = (event) => {
+  ws.onmessage = (event) => {
     try {
-      const wrapper = JSON.parse(event.data);
-      if (!wrapper.message) return;
-      const msg = JSON.parse(wrapper.message);
-      if (msg.sender === state.playerId) return;
+      const msg = JSON.parse(event.data);
+      // Ignore messages from other rooms or from ourselves
+      if (msg.room !== state.roomCode || msg.sender === state.playerId) return;
 
       if (msg.type === 'JOINED') {
-        if (!state.inMatch) {
-          sendPacket({ type: 'READY' });
-          startMatch();
-        }
-      } else if (msg.type === 'READY' && !state.inMatch) {
-        startMatch();
+        sendPacket({ type: 'READY' });
+        if (!state.inMatch) startMatch();
+      } else if (msg.type === 'READY') {
+        if (!state.inMatch) startMatch();
       } else if (msg.type === 'HIT') {
-        applyDamage(msg.damage);
+        // Ensure match is active if hit arrives right after join
+        if (!state.inMatch && roundOver.classList.contains('hidden')) startMatch();
+        applyDamage(Number(msg.damage) || 20);
       } else if (msg.type === 'ELIMINATED') {
         endRound(true);
       } else if (msg.type === 'REMATCH') {
@@ -291,8 +301,11 @@ function joinRoomStream(code, isCreator) {
     } catch (_) {}
   };
 
-  es.onerror = () => {
-    document.getElementById('lobby-status').textContent = 'Reconnecting to room...';
+  ws.onclose = () => {
+    document.getElementById('conn-status').textContent = 'RECONNECTING...';
+    if (state.roomCode) {
+      setTimeout(() => connectRoomSocket(state.roomCode, isCreator), 1000);
+    }
   };
 }
 
@@ -300,7 +313,7 @@ function applyDamage(dmg) {
   if (!state.inMatch) return;
   const vig = document.getElementById('damage-vignette');
   vig.classList.add('hit');
-  setTimeout(() => vig.classList.remove('hit'), 200);
+  setTimeout(() => vig.classList.remove('hit'), 180);
 
   if (state.shield > 0) {
     const absorbed = Math.min(state.shield, dmg);
@@ -345,7 +358,7 @@ document.getElementById('btn-host').addEventListener('click', () => {
   const code = String(Math.floor(1000 + Math.random() * 9000));
   document.getElementById('host-info').classList.remove('hidden');
   document.getElementById('room-code-display').textContent = code;
-  joinRoomStream(code, true);
+  connectRoomSocket(code, true);
 });
 
 document.getElementById('btn-join').addEventListener('click', () => {
@@ -355,7 +368,7 @@ document.getElementById('btn-join').addEventListener('click', () => {
     return;
   }
   document.getElementById('lobby-status').textContent = `Joining room ${code}...`;
-  joinRoomStream(code, false);
+  connectRoomSocket(code, false);
 });
 
 const fireBtn = document.getElementById('btn-fire');
@@ -384,7 +397,7 @@ function animate() {
   if (mixer) mixer.update(delta);
 
   const t = performance.now() * 0.0025;
-  weaponAnchor.position.y = -0.28 + Math.sin(t) * 0.004;
+  weaponAnchor.position.y = -0.34 + Math.sin(t) * 0.003;
   renderer.render(scene, camera);
 }
 
