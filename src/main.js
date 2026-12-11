@@ -320,7 +320,7 @@ document.getElementById('btn-host').addEventListener('click', async () => {
     const res = await LocalServer.startServer({ port: 8765 });
     document.getElementById('host-info').classList.remove('hidden');
     document.getElementById('host-ip-display').textContent = res.ip;
-    connectSocket('127.0.0.1');
+    setTimeout(() => connectSocket('127.0.0.1'), 400);
   } catch (e) {
     document.getElementById('lobby-status').textContent = 'Host plugin error: ' + e.message;
   }

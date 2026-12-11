@@ -26,9 +26,9 @@ public class LocalServerPlugin extends Plugin {
         int port = call.getInt("port", 8765);
         try {
             if (server != null) {
-                server.stop();
+                try { server.stop(); } catch (Exception ignored) {}
             }
-            server = new WebSocketServer(new InetSocketAddress(port)) {
+            server = new WebSocketServer(new InetSocketAddress("0.0.0.0", port)) {
                 @Override
                 public void onOpen(WebSocket conn, ClientHandshake handshake) {}
 
@@ -45,37 +45,49 @@ public class LocalServerPlugin extends Plugin {
                 }
 
                 @Override
-                public void onError(WebSocket conn, Exception ex) {}
+                public void onError(WebSocket conn, Exception ex) {
+                    if (conn == null) {
+                        call.reject("Server error: " + ex.getMessage());
+                    }
+                }
 
                 @Override
-                public void onStart() {}
+                public void onStart() {
+                    JSObject ret = new JSObject();
+                    ret.put("ip", getLocalIpAddress());
+                    call.resolve(ret);
+                }
             };
             server.setReuseAddr(true);
             server.start();
-
-            JSObject ret = new JSObject();
-            ret.put("ip", getLocalIpAddress());
-            call.resolve(ret);
         } catch (Exception e) {
             call.reject("Failed to start LAN server: " + e.getMessage());
         }
     }
 
     private String getLocalIpAddress() {
+        String fallbackIp = null;
         try {
             List<NetworkInterface> interfaces = Collections.list(NetworkInterface.getNetworkInterfaces());
+            // Pass 1: Strictly prefer Hotspot / Wi-Fi interfaces (wlan, ap, swlan)
             for (NetworkInterface intf : interfaces) {
                 if (!intf.isUp() || intf.isLoopback()) continue;
+                String name = intf.getName().toLowerCase();
+                if (name.contains("rmnet") || name.contains("ccmni") || name.contains("pdp")) continue;
+
                 for (InetAddress addr : Collections.list(intf.getInetAddresses())) {
                     if (!addr.isLoopbackAddress() && addr instanceof Inet4Address) {
                         String ip = addr.getHostAddress();
-                        if (ip != null && (ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172."))) {
+                        if (ip != null && (name.contains("wlan") || name.contains("ap") || name.contains("swlan"))) {
                             return ip;
+                        }
+                        if (ip != null && ip.startsWith("192.168.")) {
+                            fallbackIp = ip;
                         }
                     }
                 }
             }
         } catch (Exception ignored) {}
-        return "192.168.43.1";
+        return fallbackIp != null ? fallbackIp : "192.168.43.1";
     }
 }
