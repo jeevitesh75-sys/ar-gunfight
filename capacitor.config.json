@@ -1,0 +1,8 @@
+{
+  "appId": "com.jeevitesh.argunfight",
+  "appName": "AR Gunfight",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "http"
+  }
+}
